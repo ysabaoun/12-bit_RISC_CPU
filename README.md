@@ -42,7 +42,7 @@ A compact, word-addressed pipelined processor tailored for resource-constrained 
 | 101 | STR | 101 | \[SR:3\]\[BaseR:3\]\[offset3:3\] | MEM\[R\[BaseR\] \+ sext(offset3)\] \= R\[SR\] |
 | 110 | JMP / RET | 110 | \[0:1\]\[00:2\]\[BaseR:3\]\[000:3\] | PC \= R\[BaseR\] (RET is implemented as JMP R7) |
 | 110 | JSR | 110 | \[1:1\]\[offset8:8\] | R7 \= PC \+ 1, PC \= (PC \+ 1\) \+ sext(offset8) |
-| 111 | SHF | 111 | \[DR:3\]\[SR:3\]\[dir:1\]\[amt:2\] | Logical arithmetic shift |
+| 111 | SHF | 111 | \[DR:3\]\[SR:3\]\[dir:1\]\[amt:2\] | Logical shift (zero-padded); dir: 0 \= left, 1 \= right; amt \= 00..11 shifts by 0..3 bits (or map 00 to 4 if preferred). |
 
 ## **Monospaced Bit-Field Encoding Diagram**
 
@@ -59,7 +59,9 @@ LDR:    1  0  0  |     DR     |  BaseR   | offset3 |
 STR:    1  0  1  |     SR     |  BaseR   | offset3 |
 JMP:    1  1  0  |  0 |  0  0 |  BaseR   |  0  0  0 |
 JSR:    1  1  0  |  1 |         PCoffset8          |
-SHF:    1  1  1  |     DR     |    SR    | dir| amt|  (dir: 0=L, 1=R)
+
+SHF:    1  1  1  |     DR     |    SR    | dir| amt|  (dir: 0=LSL, 1=LSR, zero-pad)
+
 ```
 
 # **4\. Register Bank Convention**
@@ -88,7 +90,7 @@ The CPU implements a 3-stage synchronous pipeline: Instruction Fetch (IF), Instr
 
 ## **Branch Prediction & Squash Mechanism**
 
-* Static Prediction Strategy: Always Taken. When a BR instruction is detected in IF/ID, the target address ((PC \+ 1\) \+ sext(offset6)) is predicted as taken to optimize loop-back performance. (If predicted earlier in IF using a small pre-decode check or BTB, the PC redirects immediately; otherwise, a single redirect occurs as soon as the opcode is visible.)  
+* Static Prediction Strategy: Always Taken (via small register-based BTB). Because iCE40 EBR reads are synchronous, the opcode is not available during IF. A small direct-mapped Branch Target Buffer (e.g., 8 or 16 entries indexed by PC\[3:0\] storing valid, tag, and target) is queried in IF so previously seen BR instructions redirect immediately to the predicted target with zero cycle penalty on loop-back. On the very first encounter (BTB miss), the branch redirects once decoded in IF/ID and populates the BTB.  
 * Misprediction Detection: In the ID/EX stage, the NZP condition flags are evaluated against the instruction's n/z/p bits. If the branch evaluates to Not-Taken (contradicting the Always Taken guess), it is a misprediction, and the PC is redirected back to the fall-through address (saved pc\_plus\_1\_id).  
 * Pipeline Flush: On a not-taken misprediction (or when the target differs on JMP/JSR), the `valid_id` bit in the IF\_ID pipeline register is cleared to `0`, and `ir_id` is replaced with `12'h000` (NOP).  
 * Squash Gating: A cleared `valid_id` signal directly gates off `reg_write_en`, `mem_write_en`, and `flag_write_en` for the flushed cycle, ensuring zero architectural side effects.  
@@ -112,7 +114,7 @@ Memory is word-addressed (12-bit address, 12-bit data) covering 4096 addressable
 | `0xFF0` | LED\_REG | R/W | UPduino RGB status and external user LED output register |
 | `0xFF1` | BTN\_DATA | R | Debounced pushbutton and slider switch inputs |
 | `0xFF2` | BTN\_STATUS | R | Status flags: bit \[11\] \= 1 indicates unread button press (hardware auto-clears on read of `0xFF1`) |
-| `0xFF3` | SYS\_TICK | R | Free-running hardware system timer for delays and benchmarks |
+| `0xFF3` | SYS\_TICK | R | Free-running hardware system timer for delays and benchmarks; gated by cpu\_en so it halts alongside the CPU when EN \= 0\. |
 | `0xFF4` | SYS\_CTRL | R | Hardware execution control word: bit \[0\] \= EN (1 \= run, 0 \= halt/freeze CPU), bit \[1\] \= RST (1 \= reset CPU, highest priority). Driven directly by physical I/O pins in hardware; not polled by the OS. |
 | `0xFF5 - 0xFFF` | Reserved | N/A | Reserved address space for future expansion peripherals |
 
@@ -123,7 +125,8 @@ Memory is word-addressed (12-bit address, 12-bit data) covering 4096 addressable
   * Bit \[0\] (EN): 1 \= CPU enabled (normal execution), 0 \= CPU halted (clock-enabled freeze).  
   * Bit \[1\] (RST): 1 \= Reset active (PC \= 0x000, R6 \= 0x000, clear pipeline valid bits, IR \= 12'h000, NZP \= 3'b010), 0 \= Normal operation.  
   * Bits \[11:2\]: Reserved (read as 0).  
-* FPGA Implementation Note (iCE40UP5K): Instead of gating the physical clock line (which causes skew and timing issues on FPGAs), wire EN as a synchronous clock-enable (cpu\_en) on the PC, pipeline registers (IF\_ID, ID\_WB), register file write enable, NZP flag update, and EBR Port B write enable. Debounce/synchronize both physical input pins through a 2-flip-flop synchronizer before feeding them into the CPU control logic.  
+* Verilog Priority Order: In all clocked always blocks (PC, pipeline registers, regfile, NZP flags, SYS\_TICK), evaluate if (rst\_sync) before else if (en\_sync) so RST resets PC \= 0x000, R6 \= 0x000, NZP \= 3'b010, and pipeline valid bits immediately even while EN \= 0\.  
+* FPGA Implementation Note (iCE40UP5K): Instead of gating the physical clock line (which causes skew and timing issues on FPGAs), wire EN as a synchronous clock-enable (cpu\_en) on the PC, pipeline registers (IF\_ID, ID\_WB), register file write enable, NZP flag update, SYS\_TICK, and EBR Port B write enable. Debounce/synchronize both physical input pins through a 2-flip-flop synchronizer before feeding them into the CPU control logic.  
 * Hardware Override: Because SYS\_CTRL is driven by physical I/O pins and acts directly on the CPU control logic, user code and the OS cannot override or suppress a physical halt or reset.
 
 ## **Synchronous EBR Timing Alignment**
